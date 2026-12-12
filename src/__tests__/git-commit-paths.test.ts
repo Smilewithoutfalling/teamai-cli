@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hasCommits, commitPaths, discardChanges } from '../utils/git.js';
+import { hasCommits, commitPaths, discardChanges, pushRepoBranch, abandonPushBranch } from '../utils/git.js';
 
 // Real-git integration tests for the self-mode init-commit helpers.
 // (git.test.ts mocks simple-git globally, so these live in their own file.)
@@ -179,5 +179,52 @@ describe('discardChanges', () => {
 
     expect(gitOutput(['status', '--porcelain'])).toBe(' M app.ts\n');
     expect(fs.readFileSync(path.join(team, 'skills', 'payments', 'pay-check', 'SKILL.md'), 'utf8')).toBe('# Pay');
+  });
+});
+
+describe('abandonPushBranch', () => {
+  // A removal whose push origin rejects has committed its tombstone on a local push branch: left there, the next
+  // pull looks for that branch on origin, and the next removal's commit carries the tombstone along (#2467).
+  it('after a rejected push, leaves the clone on its default branch at the commit it had, without the push branch', async () => {
+    const origin = path.join(dir, 'origin.git');
+    const clone = path.join(dir, 'clone');
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+    execFileSync('git', ['clone', '-q', origin, clone], { stdio: 'ignore' });
+    const inClone = (args: string[]) => execFileSync('git', args, { cwd: clone, encoding: 'utf8' });
+    inClone(['config', 'user.email', 't@t.co']);
+    inClone(['config', 'user.name', 't']);
+    fs.mkdirSync(path.join(clone, 'skills', 'inv-check'), { recursive: true });
+    fs.writeFileSync(path.join(clone, 'skills', 'inv-check', 'SKILL.md'), '# Inv');
+    inClone(['add', '.']);
+    inClone(['commit', '-qm', 'init']);
+    inClone(['push', '-q', 'origin', 'main']);
+    const before = inClone(['rev-parse', 'HEAD']).trim();
+    fs.writeFileSync(path.join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+    fs.rmSync(path.join(clone, 'skills', 'inv-check'), { recursive: true });
+    fs.writeFileSync(path.join(clone, 'skills', '.removed'), 'inv-check\n');
+    const branch = 'teamai/push/alice/1';
+    await expect(pushRepoBranch(clone, 'remove', ['skills/'], branch)).rejects.toThrow();
+    expect(inClone(['branch', '--show-current']).trim()).toBe(branch);
+
+    await abandonPushBranch(clone, branch);
+
+    expect(inClone(['branch', '--show-current']).trim()).toBe('main');
+    expect(inClone(['rev-parse', 'HEAD']).trim()).toBe(before);
+    expect(inClone(['branch', '--list', branch]).trim()).toBe('');
+    expect(inClone(['status', '--porcelain', '--untracked-files=all'])).toBe('');
+    expect(fs.existsSync(path.join(clone, 'skills', '.removed'))).toBe(false);
+    expect(fs.readFileSync(path.join(clone, 'skills', 'inv-check', 'SKILL.md'), 'utf8')).toBe('# Inv');
+    expect(() => inClone(['pull', '-q', '--ff-only'])).not.toThrow();
+  });
+
+  it('does nothing when the push branch was never made', async () => {
+    fs.writeFileSync(path.join(dir, 'f.txt'), 'x');
+    git(['add', '.']);
+    git(['commit', '-qm', 'init']);
+
+    await abandonPushBranch(dir, 'teamai/push/alice/1');
+
+    expect(gitOutput(['branch', '--show-current']).trim()).toBe('main');
   });
 });

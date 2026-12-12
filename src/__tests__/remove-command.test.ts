@@ -20,6 +20,7 @@ const gitMocks = vi.hoisted(() => ({
   generateBranchName: vi.fn().mockReturnValue('teamai/push/alice/1'),
   unusedBranchName: vi.fn().mockResolvedValue('teamai/push/alice/1'),
   discardChanges: vi.fn(),
+  abandonPushBranch: vi.fn(),
 }));
 vi.mock('../utils/git.js', () => gitMocks);
 vi.mock('../utils/pending-push.js', () => ({
@@ -40,7 +41,10 @@ const handler = {
   scanLocalForPush: vi.fn().mockResolvedValue([]),
   publishedNameFor: vi.fn().mockResolvedValue(null),
   removeItem: vi.fn().mockResolvedValue(['agents/fe/vr.yaml', 'agents/be/vr.yaml']),
+  pullItem: vi.fn(),
 };
+const deliveryRecord = vi.hoisted(() => ({ ledger: { hashes: {} }, save: vi.fn() }));
+vi.mock('../pull.js', () => ({ editDeliveryRecord: vi.fn().mockResolvedValue(deliveryRecord) }));
 vi.mock('../resources/index.js', () => ({ getHandler: () => handler }));
 const spinMocks = vi.hoisted(() => ({ succeed: vi.fn(), fail: vi.fn() }));
 vi.mock('@teamai/shared/log', () => ({
@@ -378,6 +382,45 @@ describe('teamai remove exits 1 when nothing was removed', () => {
     expect(process.exitCode).toBe(1);
     expect(vi.mocked(spinMocks.fail).mock.calls.flat().join(' ')).toContain('Git push failed');
     expect(gitMocks.discardChanges).toHaveBeenCalledWith('/tmp/team-repo', ['agents/', 'rules/', '.codebuddy-plugin/']);
+  });
+
+  // The removal was committed on its push branch before origin refused it: left there, the next pull looks for that
+  // branch on origin and the member's copy is gone though nothing reached the team (#2467).
+  it('leaves the push branch for the default branch, and delivers again the copies it deleted, when the push fails', async () => {
+    const item = { name: 'vr', type: 'agents', sourcePath: '/tmp/team-repo/agents/vr.yaml', relativePath: 'agents/vr.yaml' };
+    handler.scanTeamForPull.mockResolvedValue([item, { name: 'other', type: 'agents' }]);
+    handler.removeItem.mockResolvedValueOnce(['/tmp/team-repo/agents/vr.yaml', '/home/alice/.claude/agents/vr.md']);
+    gitMocks.pushRepoBranch.mockRejectedValueOnce(new Error('remote rejected'));
+
+    await remove('agents', ['vr'], { force: true });
+
+    expect(process.exitCode).toBe(1);
+    expect(gitMocks.abandonPushBranch).toHaveBeenCalledWith('/tmp/team-repo', 'teamai/push/alice/1');
+    expect(vi.mocked(gitMocks.abandonPushBranch).mock.invocationCallOrder[0])
+      .toBeGreaterThan(vi.mocked(gitMocks.discardChanges).mock.invocationCallOrder[0] ?? Infinity);
+    expect(handler.pullItem).toHaveBeenCalledTimes(1);
+    expect(handler.pullItem).toHaveBeenCalledWith(item, expect.anything(), expect.anything(), deliveryRecord.ledger);
+    expect(deliveryRecord.save).toHaveBeenCalled();
+  });
+
+  it('delivers nothing again when the failed removal deleted only team repo files', async () => {
+    handler.scanTeamForPull.mockResolvedValue([{ name: 'vr', type: 'agents' }]);
+    handler.removeItem.mockResolvedValueOnce(['/tmp/team-repo/agents/vr.yaml']);
+    gitMocks.pushRepoBranch.mockRejectedValueOnce(new Error('remote rejected'));
+
+    await remove('agents', ['vr'], { force: true });
+
+    expect(gitMocks.abandonPushBranch).toHaveBeenCalledWith('/tmp/team-repo', 'teamai/push/alice/1');
+    expect(handler.pullItem).not.toHaveBeenCalled();
+  });
+
+  it('keeps the removal when the push went through', async () => {
+    handler.removeItem.mockResolvedValueOnce(['/tmp/team-repo/agents/vr.yaml', '/home/alice/.claude/agents/vr.md']);
+
+    await remove('agents', ['vr'], { force: true });
+
+    expect(gitMocks.abandonPushBranch).not.toHaveBeenCalled();
+    expect(handler.pullItem).not.toHaveBeenCalled();
   });
 
   // Two removals in one second generate one name, and the first leaves its branch behind, so the second's

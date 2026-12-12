@@ -3,10 +3,11 @@ import { autoDetectInit, loadStateForScope, saveStateForScope } from './config.j
 import { reconcilePlacementRecords } from './utils/pending-push.js';
 import { deliversEveryNamespace } from './resource-namespaces.js';
 import { assertNotReadOnly } from './read-only.js';
-import { DetachedTeamRepoError, pullRepo, pushRepoBranch, checkoutMaster, unusedBranchName, discardChanges } from './utils/git.js';
+import { DetachedTeamRepoError, pullRepo, pushRepoBranch, checkoutMaster, unusedBranchName, discardChanges, abandonPushBranch } from './utils/git.js';
 import { createPrWithFallback, filterExistingTopLevelPaths, providerOpensPullRequests } from './push.js';
 import { log, spinner } from '@teamai/shared/log';
 import { getHandler } from './resources/index.js';
+import type { ResourceHandler } from './resources/base.js';
 import type { GlobalOptions, ResourceType, LocalConfig, TeamaiConfig, State } from './types.js';
 import { askConfirmation } from './utils/prompt.js';
 
@@ -342,11 +343,16 @@ async function removeCore(
 
   // Remove all resources
   let totalRemoved = 0;
+  // The names whose copies outside the team checkout went too: a removal that does not reach the team delivers them again.
+  const deletedLocally: string[] = [];
+  const inTeamCheckout = (file: string): boolean => !path.relative(localConfig.repo.localPath, path.resolve(localConfig.repo.localPath, file)).startsWith('..');
 
   try {
     for (const name of found) {
       const removedPaths = await handler.removeItem(name, teamConfig, localConfig);
       totalRemoved += removedPaths.length;
+
+      if (removedPaths.some((file) => !inTeamCheckout(file))) deletedLocally.push(name);
     }
   } catch (e) {
     await discard();
@@ -376,9 +382,12 @@ async function removeCore(
   }
 
   // Git commit and push via a single branch + MR
+  let branchName: string | undefined;
+  let pushed = false;
+
   try {
     // A second removal within the same second would otherwise reuse this one's branch name, which the first left behind.
-    const branchName = await unusedBranchName(localConfig.repo.localPath, localConfig.username);
+    branchName = await unusedBranchName(localConfig.repo.localPath, localConfig.username);
 
     const nameList = found.length <= 3
       ? found.map((n) => `"${n}"`).join(', ')
@@ -397,6 +406,8 @@ async function removeCore(
       gitFiles,
       branchName,
     );
+
+    pushed = true;
 
     if (!hasChanges) {
       spin.succeed('No changes to push');
@@ -425,6 +436,9 @@ async function removeCore(
     process.exitCode = 1;
     await discard();
 
+    // The removal is committed on its push branch, and the member's copies are gone, while nothing reached the team (#2467).
+    if (!pushed) await undoUnpushedRemoval(handler, branchName, deletedLocally, qualified, teamConfig, localConfig);
+
     return;
   }
 
@@ -447,6 +461,53 @@ async function removeCore(
   // record once the default branch no longer has its file.
   // `wiki` is not tracked in pushedX state; nothing to clean here.
   await saveStateForScope(state, localConfig);
+}
+
+/**
+ * Put back what a removal whose push failed did: the team checkout on its
+ * default branch as it was, without the push branch, then the copies it
+ * deleted outside the checkout delivered again from the team source that is
+ * back, as pull delivers them. Each step that fails says how to finish it.
+ */
+async function undoUnpushedRemoval(
+  handler: ResourceHandler,
+  branchName: string | undefined,
+  names: readonly string[],
+  qualified: (item: { name: string; namespace?: string }) => string,
+  teamConfig: TeamaiConfig,
+  localConfig: LocalConfig,
+): Promise<void> {
+  const repo = localConfig.repo.localPath;
+
+  try {
+    if (branchName !== undefined) await abandonPushBranch(repo, branchName);
+  } catch (e) {
+    log.warn(
+      `Could not leave ${branchName} for the default branch of the team checkout (${e instanceof Error ? e.message : String(e)}). `
+      + `Run \`git -C ${repo} checkout -\` and \`git -C ${repo} branch -D ${branchName}\` before the next pull.`,
+    );
+
+    return;
+  }
+
+  if (names.length > 0) {
+    try {
+      const record = await (await import('./pull.js')).editDeliveryRecord(localConfig);
+      const items = (await handler.scanTeamForPull(teamConfig, localConfig)).filter((item) => names.includes(qualified(item)));
+
+      for (const item of items) await handler.pullItem(item, teamConfig, localConfig, record.ledger);
+      await record.save();
+    } catch (e) {
+      log.warn(
+        `Could not deliver ${names.join(', ')} again (${e instanceof Error ? e.message : String(e)}). `
+        + 'Run `teamai pull --force` to get the copies this removal deleted back.',
+      );
+
+      return;
+    }
+  }
+
+  log.info(`Nothing was removed: the team checkout is back as it was${names.length > 0 ? `, and ${names.join(', ')} delivered again` : ''}. Fix the push, then retry.`);
 }
 
 type McpRemovalTarget = { kind: 'target'; name: string } | { kind: 'ambiguous' } | { kind: 'not-found' };

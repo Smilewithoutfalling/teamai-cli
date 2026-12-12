@@ -1672,6 +1672,23 @@ async function leaveAndDeletePushBranch(
 }
 
 /**
+ * Give up the push branch `branchName` after its push failed: back to the
+ * default branch, at the commit it had before, and the branch deleted, as
+ * pushRepoBranch does when it has nothing to push. Left there, the commit
+ * holds the change while nothing reached origin, the next pull looks for the
+ * branch on origin and fails, and the next change commits on top of it (#2467).
+ * Changes the commit left out stay in the working tree: discard them first.
+ * A branch that was never made leaves nothing to do.
+ */
+export async function abandonPushBranch(localPath: string, branchName: string): Promise<void> {
+  const git = createGit(localPath);
+  await assertAttachedTeamRepo(git, localPath);
+
+  if (!(await git.branchLocal()).all.includes(branchName)) return;
+  await leaveAndDeletePushBranch(git, await getDefaultBranch(localPath), branchName);
+}
+
+/**
  * Switch the repo back to its default branch (main/master).
  * Used after pushRepoBranch + createPullRequest.
  *
